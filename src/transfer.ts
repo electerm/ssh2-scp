@@ -1,6 +1,8 @@
-import type { Client } from 'ssh2'
+import type { Client, ClientChannel } from 'ssh2'
 import * as fs from 'fs'
 import * as path from 'path'
+import { Readable, Transform } from 'stream'
+import { pipeline } from 'stream/promises'
 import type { SshFs } from './ssh-fs.js'
 import type {
   TransferType,
@@ -10,6 +12,13 @@ import type {
 
 export type { TransferType, TransferOptions, TransferState }
 
+/**
+ * Single file transfer over an exec channel, no SFTP required.
+ *
+ * Both directions are fully streamed — the file never has to fit in memory,
+ * so there is no size limit (the old `fs.readFileSync` upload path capped at
+ * 2 GiB because of Node's `ERR_FS_FILE_TOO_LARGE`).
+ */
 export class Transfer {
   private session: Client
   private options: TransferOptions
@@ -17,8 +26,10 @@ export class Transfer {
   private state: TransferState
   private aborted = false
   private sshFs: SshFs
+  private pauseTarget: (NodeJS.ReadableStream & { destroy?: (error?: Error) => void }) | null = null
+  private activeChannel: ClientChannel | null = null
 
-  constructor(sshFs: SshFs, options: TransferOptions) {
+  constructor (sshFs: SshFs, options: TransferOptions) {
     this.sshFs = sshFs
     this.session = (sshFs as any).session
     this.options = options
@@ -31,7 +42,7 @@ export class Transfer {
     }
   }
 
-  async startTransfer(): Promise<void> {
+  async startTransfer (): Promise<void> {
     if (this.state.completed || this.state.error || this.aborted) {
       return
     }
@@ -52,24 +63,22 @@ export class Transfer {
     } catch (err) {
       this.state.error = err as Error
       throw err
+    } finally {
+      this.pauseTarget = null
+      this.activeChannel = null
     }
   }
 
-  private async getRemoteFileSize(remotePath: string): Promise<number> {
+  private async getRemoteFileSize (remotePath: string): Promise<number> {
     const output = await this.runExec(`stat -c %s "${remotePath}" 2>/dev/null || stat -f %z "${remotePath}" 2>/dev/null`)
     return parseInt(output.trim(), 10) || 0
   }
 
-  private runExec(cmd: string, stdinData?: Buffer): Promise<string> {
+  private runExec (cmd: string): Promise<string> {
     return new Promise((resolve, reject) => {
       this.session.exec(cmd, (err, stream) => {
         if (err) {
           return reject(err)
-        }
-
-        if (stdinData) {
-          stream.stdin.write(stdinData)
-          stream.stdin.end()
         }
 
         let out = Buffer.from('')
@@ -84,8 +93,8 @@ export class Transfer {
     })
   }
 
-  private async download(): Promise<void> {
-    const { remotePath, localPath, onProgress, onData } = this.options
+  private async download (): Promise<void> {
+    const { remotePath, localPath } = this.options
 
     const dir = path.dirname(localPath)
     if (!fs.existsSync(dir)) {
@@ -94,84 +103,213 @@ export class Transfer {
 
     this.state.total = await this.getRemoteFileSize(remotePath)
 
-    return new Promise((resolve, reject) => {
-      const cmd = `dd if="${remotePath}" bs=${this.chunkSize} 2>/dev/null`
+    const channel = await this.execStream(`dd if="${remotePath}" bs=${this.chunkSize}`)
+    this.activeChannel = channel
+    this.pauseTarget = channel
+    const closePromise = this.waitForChannelClose(channel)
 
-      this.session.exec(cmd, (err, stream) => {
-        if (err) {
-          return reject(err)
+    const writeStream = fs.createWriteStream(localPath, { highWaterMark: this.chunkSize })
+
+    try {
+      await Promise.all([
+        pipeline(this.channelToReadable(channel), this.createProgressStream(), writeStream),
+        closePromise
+      ])
+    } catch (err) {
+      // belt and braces: `channelToReadable()` already closes the channel when
+      // pipeline tears the source down, but a failure raised by the exit-code
+      // watcher (rather than by pipeline) must not leave the remote `dd`
+      // blocked on a channel nobody reads any more
+      this.activeChannel?.close()
+      throw err
+    }
+  }
+
+  private async upload (): Promise<void> {
+    const { remotePath, localPath } = this.options
+
+    const localStats = await fs.promises.stat(localPath)
+    if (!localStats.isFile()) {
+      throw new Error(`Local path is not a file: ${localPath}`)
+    }
+    this.state.total = localStats.size
+
+    const channel = await this.execStream(`dd of="${remotePath}" bs=${this.chunkSize}`)
+    this.activeChannel = channel
+    const closePromise = this.waitForChannelClose(channel)
+
+    const readStream = fs.createReadStream(localPath, { highWaterMark: this.chunkSize })
+    this.pauseTarget = readStream
+
+    try {
+      await Promise.all([
+        pipeline(readStream, this.createProgressStream(), this.getChannelWritable(channel)),
+        closePromise
+      ])
+    } catch (err) {
+      // a remote failure (e.g. the target disk is full) closes the channel
+      // under us; make sure we do not leave it half open
+      this.activeChannel?.close()
+      throw err
+    }
+  }
+
+  pause (): void {
+    this.state.paused = true
+    this.pauseTarget?.pause()
+  }
+
+  resume (): void {
+    this.state.paused = false
+    this.pauseTarget?.resume()
+  }
+
+  getState (): TransferState {
+    return { ...this.state }
+  }
+
+  destroy (): void {
+    this.aborted = true
+    this.pauseTarget?.destroy?.(this.createAbortError())
+    this.activeChannel?.close()
+  }
+
+  private createAbortError (): Error {
+    return new Error('Transfer aborted')
+  }
+
+  /**
+   * Wrap an exec channel in a real `Readable` so it can be used as a
+   * `pipeline()` source.
+   *
+   * An ssh2 `ClientChannel` is a `Duplex` created with `emitClose: false`, so it
+   * never emits a stream `'close'` event. `pipeline()` (and `finished()`) wait
+   * for exactly that event to observe a source being torn down, which means:
+   *
+   *   - when the destination fails, pipeline destroys the source, but the
+   *     channel never reports the close and the pipeline promise stays pending
+   *     **forever** — a full local disk hung the download with no error and no
+   *     rejection at all;
+   *   - calling `channel.close()` by hand does not help, because that only
+   *     sends CHANNEL_CLOSE on the wire and still emits no stream event.
+   *
+   * Feeding the channel into a plain `Readable` (which does emit `'close'`)
+   * restores the normal semantics: pipeline can destroy it, the destroy closes
+   * the channel — which is what unblocks the remote `dd` — and the pipeline
+   * promise rejects with the original error.
+   */
+  private channelToReadable (channel: ClientChannel): Readable {
+    const source = new Readable({
+      highWaterMark: this.chunkSize,
+      read: () => {
+        // `read()` is also called while the transfer is paused; resuming the
+        // channel unconditionally would silently defeat pause()
+        if (!this.state.paused) {
+          channel.resume()
+        }
+      }
+    })
+
+    channel.on('data', (chunk: Buffer) => {
+      if (!source.push(chunk)) {
+        channel.pause()
+      }
+    })
+    // a clean EOF from the remote; deliberately *not* tied to the channel's
+    // 'close', which can fire while chunks are still buffered in `source`
+    channel.on('end', () => source.push(null))
+    channel.on('error', (error: Error) => source.destroy(error))
+    source.on('close', () => channel.close())
+
+    return source
+  }
+
+  private createProgressStream (): Transform {
+    return new Transform({
+      highWaterMark: this.chunkSize,
+      transform: (chunk, _encoding, callback) => {
+        if (this.aborted) {
+          callback(this.createAbortError())
+          return
         }
 
-        const writeStream = fs.createWriteStream(localPath)
-        let localTransferred = 0
+        const byteLength = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk))
+        this.state.transferred += byteLength
 
-        stream.on('data', (data: Buffer) => {
-          if (this.state.paused || this.aborted) {
-            return
-          }
+        if (this.options.onProgress) {
+          const visibleTransferred = this.state.total > 0
+            ? Math.min(this.state.transferred, this.state.total)
+            : this.state.transferred
+          this.options.onProgress(visibleTransferred, this.state.total)
+        }
 
-          writeStream.write(data)
-          localTransferred += data.length
-          this.state.transferred = localTransferred
+        if (this.options.onData) {
+          this.options.onData(byteLength)
+        }
 
-          if (onProgress) {
-            onProgress(localTransferred, this.state.total)
-          }
+        callback(null, chunk)
+      }
+    })
+  }
 
-          if (onData) {
-            onData(data.length)
-          }
-        })
+  private getChannelWritable (channel: ClientChannel): NodeJS.WritableStream {
+    const withStdin = channel as ClientChannel & { stdin?: NodeJS.WritableStream }
+    return withStdin.stdin || channel
+  }
 
-        stream.on('close', () => {
-          writeStream.end(() => {
-            resolve()
-          })
-        })
-
-        stream.on('error', (err: Error) => {
-          this.state.error = err
-          writeStream.end()
+  private execStream (cmd: string): Promise<ClientChannel> {
+    return new Promise((resolve, reject) => {
+      this.session.exec(cmd, (err, channel) => {
+        if (err) {
           reject(err)
-        })
+          return
+        }
+        resolve(channel)
       })
     })
   }
 
-  private async upload(): Promise<void> {
-    const { remotePath, localPath, onProgress, onData } = this.options
+  private waitForChannelClose (channel: ClientChannel): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let stderr = ''
+      let settled = false
 
-    const fileContent = fs.readFileSync(localPath)
-    this.state.total = fileContent.length
+      const settle = (error?: Error) => {
+        if (settled) {
+          return
+        }
 
-    await this.runExec(`dd of="${remotePath}" bs=${this.chunkSize} 2>/dev/null`, fileContent)
+        settled = true
+        if (error) {
+          reject(error)
+          return
+        }
 
-    this.state.transferred = this.state.total
+        resolve()
+      }
 
-    if (onProgress) {
-      onProgress(this.state.total, this.state.total)
-    }
+      const handleExit = (code?: number) => {
+        if (this.aborted) {
+          settle(this.createAbortError())
+          return
+        }
 
-    if (onData) {
-      onData(fileContent.length)
-    }
+        if (typeof code === 'number' && code !== 0) {
+          settle(new Error(stderr.trim() || `Remote command failed with exit code ${code}`))
+          return
+        }
 
-    this.state.completed = true
-  }
+        settle()
+      }
 
-  pause(): void {
-    this.state.paused = true
-  }
-
-  resume(): void {
-    this.state.paused = false
-  }
-
-  getState(): TransferState {
-    return { ...this.state }
-  }
-
-  destroy(): void {
-    this.aborted = true
+      channel.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      channel.on('exit', handleExit)
+      channel.on('close', handleExit)
+      channel.on('error', (error: Error) => {
+        settle(error)
+      })
+    })
   }
 }

@@ -8,6 +8,7 @@ Remote file system operations/file transfer over SSH2 session without SFTP
 
 - File operations via SSH2 shell/command session (no SFTP required)
 - Supports all common file system operations
+- Streaming single-file transfer, with no file size limit
 - Non-UTF-8 encoding support (e.g. GBK) via optional iconv-lite
 - Both ESM and CJS exports
 - TypeScript support
@@ -150,6 +151,20 @@ await transfer.startTransfer()
 - `chunkSize` - Chunk size for transfer (default: 32768)
 - `onProgress` - Progress callback `(transferred, total) => void`
 - `onData` - Data callback `(count) => void`
+
+### Transfer Notes
+
+- Both directions are fully streamed through `dd` over the exec channel — the
+  file never has to fit in memory, so **there is no file size limit**. Uploads
+  used to `readFileSync` the whole file first, which capped them at 2 GiB with
+  Node's `ERR_FS_FILE_TOO_LARGE`.
+- `pause()` / `resume()` work in both directions.
+- `destroy()` aborts the transfer and closes the remote `dd` with it.
+- `startTransfer()` rejects on failure, from either side. That includes a local
+  write error such as `ENOSPC` on a full disk — that case used to hang forever
+  with no error at all.
+- On a failed transfer, `getState().transferred` only counts bytes that actually
+  reached the destination.
 
 ## Folder Transfer
 

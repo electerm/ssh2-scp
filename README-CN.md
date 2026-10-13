@@ -8,6 +8,7 @@
 
 - 通过 SSH2 shell/command 会话进行文件操作（无需 SFTP）
 - 支持所有常用文件系统操作
+- 单文件传输全程流式处理，无文件大小限制
 - 支持非 UTF-8 编码（如 GBK），通过可选的 iconv-lite 实现
 - 同时支持 ESM 和 CJS 导出
 - 支持 TypeScript
@@ -150,6 +151,14 @@ await transfer.startTransfer()
 - `chunkSize` - 传输块大小（默认：32768）
 - `onProgress` - 进度回调函数 `(transferred, total) => void`
 - `onData` - 数据回调函数 `(count) => void`
+
+### 传输说明
+
+- 两个方向都通过 exec 通道用 `dd` 全程流式传输，文件不需要放进内存，因此**没有文件大小限制**。此前的上传会先 `readFileSync` 整个文件，受 Node 的 `ERR_FS_FILE_TOO_LARGE` 限制，最大只能传 2 GiB。
+- `pause()` / `resume()` 在上传和下载两个方向都可用。
+- `destroy()` 会中止传输，并同时关闭远端的 `dd` 进程。
+- 任一方向出错时 `startTransfer()` 都会 reject，包括本地写入失败（例如磁盘写满时的 `ENOSPC`）——这种情况以前会一直挂住且不报任何错误。
+- 传输失败时，`getState().transferred` 只统计真正写入目标端的字节数。
 
 ## 文件夹传输
 

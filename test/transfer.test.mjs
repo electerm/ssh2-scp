@@ -17,6 +17,9 @@ const LOCAL_TEST_DIR = `/tmp/local-test-ssh-fs-${TIMESTAMP}`
 
 const TEST_TIMEOUT = 10000
 const RUNNER_TIMEOUT = 60000
+// The >2 GiB regression test moves ~4 GiB over the wire, so it is opt-in like
+// the folder-transfer integration suites.
+const RUN_LARGE_TRANSFER_TEST = process.env.RUN_LARGE_TRANSFER_TEST === '1'
 
 let sftp
 let conn
@@ -29,6 +32,17 @@ function resetTimer() {
     if (conn) conn.end()
     process.exit(1)
   }, RUNNER_TIMEOUT)
+}
+
+// streaming md5 so a multi-GiB file never has to fit in memory
+function md5File(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('md5')
+    fs.createReadStream(filePath)
+      .on('data', chunk => hash.update(chunk))
+      .on('error', reject)
+      .on('end', () => resolve(hash.digest('hex')))
+  })
 }
 
 async function connectSSH() {
@@ -244,6 +258,100 @@ async function runTests() {
     uploadTransfer.destroy()
     downloadTransfer.destroy()
   }, 30000)
+
+  // Regression: the old upload used fs.readFileSync, so anything above 2 GiB
+  // died with ERR_FS_FILE_TOO_LARGE before a single byte was sent.
+  await test('should fail loudly when the remote file does not exist', async () => {
+    const localPath = path.join(LOCAL_TEST_DIR, 'missing-remote.txt')
+    const transfer = new Transfer(sftp, {
+      type: 'download',
+      remotePath: `${TEST_BASE_DIR}/definitely-not-here-${TIMESTAMP}.txt`,
+      localPath,
+      chunkSize: 4096
+    })
+
+    let error = null
+    try {
+      await transfer.startTransfer()
+    } catch (err) {
+      error = err
+    }
+
+    assert(error, 'Download of a missing remote file must reject, not report success')
+    assert(!transfer.getState().completed, 'Transfer must not be marked completed')
+    console.log(`    rejected with: ${error.message}`)
+
+    transfer.destroy()
+  })
+
+  if (!RUN_LARGE_TRANSFER_TEST) {
+    console.log('\n▶ (skipped) >2 GiB transfer test — set RUN_LARGE_TRANSFER_TEST=1 to run it')
+  }
+
+  await test('should upload and download a file larger than 2 GiB', async () => {
+    if (!RUN_LARGE_TRANSFER_TEST) {
+      return
+    }
+    // 2 GiB + 1 byte: the smallest size the readFileSync implementation could
+    // not handle at all.
+    const fileSize = 2 * 1024 * 1024 * 1024 + 1
+    const localPath = path.join(LOCAL_TEST_DIR, 'huge.bin')
+    const remotePath = `${TEST_BASE_DIR}/huge.bin`
+    const downloadPath = path.join(LOCAL_TEST_DIR, 'huge-downloaded.bin')
+
+    // sparse, so creating it is instant; markers at both ends catch a
+    // truncation or a wrong offset
+    const fd = fs.openSync(localPath, 'w')
+    fs.ftruncateSync(fd, fileSize)
+    fs.writeSync(fd, Buffer.from('START'), 0, 5, 0)
+    fs.writeSync(fd, Buffer.from('END'), 0, 3, fileSize - 3)
+    fs.closeSync(fd)
+
+    const originalMd5 = await md5File(localPath)
+
+    const upload = new Transfer(sftp, {
+      type: 'upload',
+      remotePath,
+      localPath,
+      chunkSize: 262144
+    })
+
+    const uploadStart = Date.now()
+    await upload.startTransfer()
+    const uploadMs = Date.now() - uploadStart
+    const uploadState = upload.getState()
+    assert(uploadState.completed, 'Upload should be completed')
+    assert(
+      uploadState.transferred === fileSize,
+      `Uploaded ${uploadState.transferred} bytes, expected ${fileSize}`
+    )
+    console.log(`    Upload: ${(fileSize / 1024 / 1024 / (uploadMs / 1000)).toFixed(1)} MB/s (${uploadMs}ms)`)
+
+    const download = new Transfer(sftp, {
+      type: 'download',
+      remotePath,
+      localPath: downloadPath,
+      chunkSize: 262144
+    })
+
+    const downloadStart = Date.now()
+    await download.startTransfer()
+    const downloadMs = Date.now() - downloadStart
+    assert(download.getState().completed, 'Download should be completed')
+    console.log(`    Download: ${(fileSize / 1024 / 1024 / (downloadMs / 1000)).toFixed(1)} MB/s (${downloadMs}ms)`)
+
+    const downloadedSize = fs.statSync(downloadPath).size
+    assert(downloadedSize === fileSize, `Downloaded ${downloadedSize} bytes, expected ${fileSize}`)
+
+    const roundTripMd5 = await md5File(downloadPath)
+    assert(roundTripMd5 === originalMd5, `MD5 should match: ${originalMd5} vs ${roundTripMd5}`)
+
+    upload.destroy()
+    download.destroy()
+
+    fs.rmSync(localPath, { force: true })
+    fs.rmSync(downloadPath, { force: true })
+  }, 300000)
 
   console.log(`\n▶ File Transfer (SSH-based)`)
   console.log(`  ✔ passed: ${passed}, failed: ${failed}`)
