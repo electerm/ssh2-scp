@@ -1,6 +1,11 @@
 import { SshFs, parseModeFromLongname } from '../dist/esm/ssh-fs.js'
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
+import { exec } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, delimiter } from 'node:path'
+import { promisify } from 'node:util'
 
 /**
  * Creates a mock SSH client that captures executed commands
@@ -299,7 +304,33 @@ describe('SshFs file timestamps', () => {
         assert.equal(stat.mtime, ms / 1000)
         assert.equal(stat.atime, 0)
       }
-      assert.ok(client.getCommands().every(cmd => cmd.includes('LC_ALL=C TZ=UTC0')))
+      assert.ok(client.getCommands().every(cmd => cmd.includes('LC_TIME=C TZ=UTC0')))
     })
   }
+})
+
+test('BusyBox tab width cannot consume the operand and LC_ALL preserves the character locale', {
+  skip: process.platform === 'win32'
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'ssh-fs-ls-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, 'ls'), `#!/bin/sh
+case "$*" in
+  *--full-time*) exit 1 ;;
+  *-dT*) echo .; exit 0 ;;
+  *T*) name=current-file ;;
+  *) case "$2" in /target|/target/café) name=café ;; *) exit 1 ;; esac ;;
+esac
+if [ "$LC_TIME" != C ] || [ "$TZ" != UTC0 ]; then exit 1; fi
+if [ -n "$LC_ALL" ] || [ "$LC_CTYPE" != C.UTF-8 ]; then name=caf??; fi
+printf '%s %s\\n' '-rw-r--r-- 1 1000 1000 8 Jan  1 2025' "$name"
+`, { mode: 0o755 })
+  const fs = new SshFs({})
+  fs.runCmd = async cmd => (await promisify(exec)(cmd, {
+    env: { ...process.env, PATH: dir + delimiter + process.env.PATH, LANG: 'C', LC_ALL: 'C.UTF-8' }
+  })).stdout
+  const [file] = await fs.list('/target')
+  assert.equal(file.name, 'café')
+  assert.equal((await fs.stat('/target/' + file.name)).size, 8)
+  assert.equal((await fs.lstat('/target/' + file.name)).size, 8)
 })

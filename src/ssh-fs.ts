@@ -171,13 +171,16 @@ export class SshFs {
   private async readListings (remotePath: string, flags: string) {
     const operand = remotePath.startsWith('-') ? './' + remotePath : remotePath
     const path = "'" + operand.replace(/'/g, "'\\''") + "'"
-    // GNU/BusyBox and BSD ls use different flags for a full timestamp.
-    const listing = (flags: string) => {
-      const ls = `ls -${flags}`
-      return `( ${ls} --full-time "$1" 2>/dev/null || ${ls}T "$1" 2>/dev/null || ${ls} "$1" )`
-    }
-    // Query both timestamps in one SSH round trip. NUL cannot occur in a filename.
-    const script = `export LC_ALL=C TZ=UTC0; ${listing(flags)} && printf "\\000" && ${listing(flags + 'u')}`
+    // Probe a known operand. Older BusyBox treats -T as a tab width and can
+    // list the working directory successfully after consuming the requested path.
+    const script = [
+      'if [ -n "$LC_ALL" ]; then export LC_CTYPE="$LC_ALL"; unset LC_ALL; fi',
+      'export LC_TIME=C TZ=UTC0',
+      'if ls -d --full-time / >/dev/null 2>&1; then full=--full-time; ' +
+        'elif [ "$(ls -dT / 2>/dev/null)" = / ]; then full=-T; else full=; fi',
+      // Only the probed option may expand to zero arguments. Always quote the path.
+      `ls -${flags} $full "$1" && printf "\\000" && ls -${flags}u $full "$1"`
+    ].join('; ')
     const output = await this.runCmd(`sh -c '${script}' sh ${path}`)
     const [modified, accessed = ''] = output.split('\0')
     return { entries: parseListing(modified), accessed: parseListing(accessed) }
