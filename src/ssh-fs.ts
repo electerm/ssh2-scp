@@ -44,12 +44,6 @@ export class SshFs {
     return mode & 0o7777
   }
 
-  private getMonthIndex (month: string): number {
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-    return months.indexOf(month)
-  }
-
-
   private runCmd (cmd: string, timeout = 30000): Promise<string> {
     return new Promise((resolve, reject) => {
       let timeoutId: ReturnType<typeof setTimeout>
@@ -174,66 +168,43 @@ export class SshFs {
     }
   }
 
-  private async listFiles (remotePath: string): Promise<FileInfo[]> {
-    const output = await this.runCmd(`ls -la "${remotePath}"`)
-    const lines = output.trim().split('\n')
-    const result: FileInfo[] = []
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim()
-      if (!line || i === 0) continue
-
-      const parts = line.split(/\s+/)
-      if (parts.length < 9) continue
-
-      const type = parts[0].charAt(0)
-      let name = parts.slice(8).join(' ')
-      // `ls -la` renders symlinks as "name -> target", while native SFTP
-      // readdir returns only the link name. Strip the " -> target" suffix so
-      // callers receive the bare link name and can stat/resolve it correctly.
-      if (type === 'l') {
-        const arrow = name.indexOf(' -> ')
-        if (arrow > 0) {
-          name = name.slice(0, arrow)
-        }
-      }
-      if (name === '.' || name === '..') continue
-      const mode = parseModeFromLongname(parts[0])
-      const owner = parseInt(parts[2], 10)
-      const group = parseInt(parts[3], 10)
-      const size = parseInt(parts[4], 10)
-      const month = parts[5]
-      const day = parts[6]
-      const timeOrYear = parts[7]
-
-      let mtime = 0
-      const now = new Date()
-      const year = now.getFullYear()
-      if (timeOrYear.includes(':')) {
-        const [hour, minute] = timeOrYear.split(':').map(Number)
-        mtime = new Date(year, this.getMonthIndex(month), parseInt(day, 10), hour, minute).getTime()
-      } else {
-        mtime = new Date(parseInt(timeOrYear, 10), this.getMonthIndex(month), parseInt(day, 10)).getTime()
-      }
-
-      result.push({
-        type,
-        name,
-        size,
-        modifyTime: mtime,
-        accessTime: mtime,
-        mode,
-        rights: {
-          user: parts[0].substring(1, 4),
-          group: parts[0].substring(4, 7),
-          other: parts[0].substring(7, 10)
-        },
-        owner,
-        group
-      })
+  private async readListings (remotePath: string, flags: string) {
+    const operand = remotePath.startsWith('-') ? './' + remotePath : remotePath
+    const path = "'" + operand.replace(/'/g, "'\\''") + "'"
+    // GNU/BusyBox and BSD ls use different flags for a full timestamp.
+    const listing = (flags: string) => {
+      const ls = `ls -${flags}`
+      return `( ${ls} --full-time "$1" 2>/dev/null || ${ls}T "$1" 2>/dev/null || ${ls} "$1" )`
     }
+    // Query both timestamps in one SSH round trip. NUL cannot occur in a filename.
+    const script = `export LC_ALL=C TZ=UTC0; ${listing(flags)} && printf "\\000" && ${listing(flags + 'u')}`
+    const output = await this.runCmd(`sh -c '${script}' sh ${path}`)
+    const [modified, accessed = ''] = output.split('\0')
+    return { entries: parseListing(modified), accessed: parseListing(accessed) }
+  }
 
-    return result
+  private async listFiles (remotePath: string): Promise<FileInfo[]> {
+    const { entries, accessed } = await this.readListings(remotePath, 'lan')
+    const accessTimes = new Map(accessed.map(entry => [entry.name, entry.timestamp]))
+    return entries.flatMap(({ permissions, uid, gid, size, name, timestamp }) => {
+      const type = permissions[0]
+      const accessTime = accessTimes.get(name) ?? NaN
+      if (type === 'l') name = name.split(' -> ')[0]
+      if (name === '.' || name === '..') return []
+      return [{
+        type, name, size,
+        modifyTime: timestamp,
+        accessTime,
+        mode: parseModeFromLongname(permissions),
+        rights: {
+          user: permissions.substring(1, 4),
+          group: permissions.substring(4, 7),
+          other: permissions.substring(7, 10)
+        },
+        owner: uid,
+        group: gid
+      }]
+    })
   }
 
   list (remotePath: string): Promise<FileInfo[]> {
@@ -247,37 +218,29 @@ export class SshFs {
     return this.runCmd(cmd)
   }
 
-  async stat (remotePath: string): Promise<Stats> {
-    const isSymlink = await this.runCmd(`test -L "${remotePath}" && echo 1 || echo 0`).then(r => r.trim() === '1')
-    const output = await this.runCmd(`ls -la "${remotePath}"`)
-    const parts = output.trim().split(/\s+/)
-    if (parts.length < 9) {
-      return {
-        size: 0, mode: 0, uid: 0, gid: 0, atime: 0, mtime: 0,
-        isFile: () => false, isDirectory: () => false, isSymbolicLink: () => false,
-        isBlockDevice: () => false, isCharacterDevice: () => false, isFIFO: () => false, isSocket: () => false
-      }
-    }
-    const size = parseInt(parts[4], 10)
-    const modeStr = parts[0]
-    const mode = parseModeFromLongname(modeStr)
-    const uid = parseInt(parts[2], 10)
-    const gid = parseInt(parts[3], 10)
+  private async readStats (remotePath: string, flags: string): Promise<Stats> {
+    const { entries: [entry], accessed: [access] } = await this.readListings(remotePath, flags)
+    if (!entry) throw new Error(`Cannot read file metadata: ${remotePath}`)
+    const type = entry.permissions[0]
     return {
-      size,
-      mode,
-      uid,
-      gid,
-      atime: 0,
-      mtime: 0,
-      isFile: () => modeStr.startsWith('-'),
-      isDirectory: () => modeStr.startsWith('d'),
-      isSymbolicLink: () => isSymlink,
-      isBlockDevice: () => modeStr.startsWith('b'),
-      isCharacterDevice: () => modeStr.startsWith('c'),
-      isFIFO: () => modeStr.startsWith('p'),
-      isSocket: () => modeStr.startsWith('s')
+      size: entry.size,
+      mode: parseModeFromLongname(entry.permissions),
+      uid: entry.uid,
+      gid: entry.gid,
+      atime: Math.floor(access?.timestamp / 1000),
+      mtime: Math.floor(entry.timestamp / 1000),
+      isFile: () => type === '-',
+      isDirectory: () => type === 'd',
+      isSymbolicLink: () => type === 'l',
+      isBlockDevice: () => type === 'b',
+      isCharacterDevice: () => type === 'c',
+      isFIFO: () => type === 'p',
+      isSocket: () => type === 's'
     }
+  }
+
+  stat (remotePath: string): Promise<Stats> {
+    return this.readStats(remotePath, 'ldnL')
   }
 
   readlink (remotePath: string) {
@@ -289,38 +252,8 @@ export class SshFs {
       .catch(() => this.runCmd(`cd "${remotePath}" && pwd`).then(output => output.trim()))
   }
 
-  async lstat (remotePath: string): Promise<Stats> {
-    const output = await this.runCmd(`ls -ld "${remotePath}"`)
-    const isSymlink = output.trim().startsWith('l')
-    const lsOutput = await this.runCmd(`ls -la "${remotePath}"`)
-    const parts = lsOutput.trim().split(/\s+/)
-    if (parts.length < 9) {
-      return {
-        size: 0, mode: 0, uid: 0, gid: 0, atime: 0, mtime: 0,
-        isFile: () => false, isDirectory: () => false, isSymbolicLink: () => false,
-        isBlockDevice: () => false, isCharacterDevice: () => false, isFIFO: () => false, isSocket: () => false
-      }
-    }
-    const size = parseInt(parts[4], 10)
-    const modeStr = parts[0]
-    const mode = parseModeFromLongname(modeStr)
-    const uid = parseInt(parts[2], 10)
-    const gid = parseInt(parts[3], 10)
-    return {
-      size,
-      mode,
-      uid,
-      gid,
-      atime: 0,
-      mtime: 0,
-      isFile: () => !isSymlink && modeStr.startsWith('-'),
-      isDirectory: () => !isSymlink && modeStr.startsWith('d'),
-      isSymbolicLink: () => isSymlink,
-      isBlockDevice: () => modeStr.startsWith('b'),
-      isCharacterDevice: () => modeStr.startsWith('c'),
-      isFIFO: () => modeStr.startsWith('p'),
-      isSocket: () => modeStr.startsWith('s')
-    }
+  lstat (remotePath: string): Promise<Stats> {
+    return this.readStats(remotePath, 'ldn')
   }
 
   chmod (remotePath: string, mode: number) {
@@ -397,6 +330,34 @@ export class SshFs {
       await this.runCmd(`chmod ${this.maskMode(mode).toString(8)} "${remotePath}"`)
     }
   }
+}
+
+function parseListing (output: string) {
+  return output.split('\n').flatMap(line => {
+    const fields = /^([bcdlps-]\S*)\s+\d+\s+(\S+)\s+(\S+)\s+(\d+(?:,\s*\d+)?|0x[\da-fA-F]+)\s+(.+)$/.exec(line)
+    if (!fields) return []
+    const [, permissions, uid, gid, size, tail] = fields
+    const parsed = parseListingDate(tail)
+    if (!parsed) return []
+    return [{ permissions, uid: Number(uid), gid: Number(gid), size: parseInt(size), ...parsed }]
+  })
+}
+
+// Both ls variants run in UTC. Keep filenames separate from their date fields.
+function parseListingDate (tail: string) {
+  const iso = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(\.\d+)?(?: ([+-]\d{4}))? (.+)$/.exec(tail)
+  if (iso) {
+    const [, date, time, fraction = '', zone = 'Z', name] = iso
+    return { timestamp: Date.parse(date + 'T' + time + fraction.slice(0, 4) + zone), name }
+  }
+  const bsd = /^(\w{3})\s+(\d+) (\d{2}:\d{2}:\d{2}) (\d{4}) (.+)$/.exec(tail)
+  if (bsd) {
+    const [, month, day, time, year, name] = bsd
+    return { timestamp: Date.parse(`${day} ${month} ${year} ${time} GMT`), name }
+  }
+  // Minimal ls implementations may omit either the year or the time of day.
+  const brief = /^\w{3}\s+\d+\s+(?:\d{2}:\d{2}|\d{4}) (.+)$/.exec(tail)
+  return brief ? { timestamp: NaN, name: brief[1] } : undefined
 }
 
 export function createSshFs (session: Client, options?: SshFsOptions): SshFs {

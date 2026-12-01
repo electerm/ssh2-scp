@@ -279,3 +279,27 @@ describe('SshFs list symlink parsing', () => {
     assert.equal(list[0].name, 'weird -> name.txt')
   })
 })
+
+describe('SshFs file timestamps', () => {
+  const ms = Date.UTC(2025, 11, 31, 23, 30, 45)
+  for (const [format, modified, accessed] of [
+    ['GNU', '2025-12-31 23:30:45.000000000 +0000', '1970-01-01 00:00:00.000000000 +0000'],
+    ['numeric offset', '2026-01-01 07:30:45 +0800', '1970-01-01 08:00:00 +0800'],
+    ['BSD', 'Dec 31 23:30:45 2025', 'Jan  1 00:00:00 1970']
+  ]) {
+    test(format + ' list uses milliseconds and stat/lstat use seconds', async () => {
+      const row = date => '-rw-r--r-- 1 1000 1000 5 ' + date + ' test  file'
+      const client = createOutputMock({ 'ls -': row(modified) + '\0' + row(accessed) })
+      const fs = new SshFs(client)
+      const [file] = await fs.list('/dir')
+      assert.equal(file.name, 'test  file')
+      assert.equal(file.modifyTime, ms)
+      assert.equal(file.accessTime, 0)
+      for (const stat of [await fs.stat('/dir/test  file'), await fs.lstat('/dir/test  file')]) {
+        assert.equal(stat.mtime, ms / 1000)
+        assert.equal(stat.atime, 0)
+      }
+      assert.ok(client.getCommands().every(cmd => cmd.includes('LC_ALL=C TZ=UTC0')))
+    })
+  }
+})
