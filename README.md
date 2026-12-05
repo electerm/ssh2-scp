@@ -2,7 +2,7 @@
 
 Remote file system operations/file transfer over SSH2 session without SFTP
 
-[中文](./README-CN.md)
+[中文](./README-CN.md) · [Electerm documentation](https://docs.electerm.org)
 
 ## Features
 
