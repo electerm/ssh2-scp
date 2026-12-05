@@ -2,7 +2,7 @@
 
 通过 SSH2 会话进行远程文件系统操作/文件传输（无需 SFTP）。
 
-[English](./README.md)
+[English](./README.md) · [Electerm 文档](https://docs.electerm.org)
 
 ## 特性
 
