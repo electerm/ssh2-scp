@@ -156,16 +156,17 @@ describe('hostile file names stay inert in a real shell', {
   test('a leading dash is deleted as a file, not parsed as a flag', async t => {
     const dir = await withDir(t)
     await writeFile(at(dir, '-rf.txt'), 'hello')
-    await new SshFs(createShellSession(dir)).rm(at(dir, '-rf.txt'))
+    await new SshFs(createShellSession(dir)).rm('-rf.txt')
     assert.deepEqual(await readdir(dir), [])
   })
 
-  test('rmrf removes a directory whose child name carries a substitution', async t => {
+  test('rmrf removes a nonempty directory without running its name', async t => {
     const dir = await withDir(t)
-    const sub = at(dir, 'folder')
-    await new SshFs(createShellSession(dir)).mkdir(sub)
-    await writeFile(at(sub, HOSTILE), 'hello')
-    await new SshFs(createShellSession(dir)).rmdir(sub)
+    const sub = at(dir, HOSTILE)
+    const fs = new SshFs(createShellSession(dir))
+    await fs.mkdir(sub)
+    await writeFile(at(sub, 'child.txt'), 'hello')
+    await fs.rmrf(sub)
     assert.deepEqual(await readdir(dir), [])
   })
 
