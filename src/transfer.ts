@@ -4,6 +4,7 @@ import * as path from 'path'
 import { Readable, Transform } from 'stream'
 import { pipeline } from 'stream/promises'
 import type { SshFs } from './ssh-fs.js'
+import { quotePosixPath } from './quote-path.js'
 import type {
   TransferType,
   TransferOptions,
@@ -70,7 +71,8 @@ export class Transfer {
   }
 
   private async getRemoteFileSize (remotePath: string): Promise<number> {
-    const output = await this.runExec(`stat -c %s "${remotePath}" 2>/dev/null || stat -f %z "${remotePath}" 2>/dev/null`)
+    const quoted = quotePosixPath(remotePath)
+    const output = await this.runExec(`stat -c %s ${quoted} 2>/dev/null || stat -f %z ${quoted} 2>/dev/null`)
     return parseInt(output.trim(), 10) || 0
   }
 
@@ -103,7 +105,7 @@ export class Transfer {
 
     this.state.total = await this.getRemoteFileSize(remotePath)
 
-    const channel = await this.execStream(`dd if="${remotePath}" bs=${this.chunkSize}`)
+    const channel = await this.execStream(`dd if=${quotePosixPath(remotePath)} bs=${this.chunkSize}`)
     this.activeChannel = channel
     this.pauseTarget = channel
     const closePromise = this.waitForChannelClose(channel)
@@ -134,7 +136,7 @@ export class Transfer {
     }
     this.state.total = localStats.size
 
-    const channel = await this.execStream(`dd of="${remotePath}" bs=${this.chunkSize}`)
+    const channel = await this.execStream(`dd of=${quotePosixPath(remotePath)} bs=${this.chunkSize}`)
     this.activeChannel = channel
     const closePromise = this.waitForChannelClose(channel)
 

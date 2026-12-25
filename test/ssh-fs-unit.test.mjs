@@ -49,7 +49,7 @@ describe('SshFs maskMode', { concurrency: false }, () => {
     const commands = mockClient.getCommands()
     assert.equal(commands.length, 1)
     // Should strip file-type bits, leaving only 0o644
-    assert.equal(commands[0], 'chmod 644 "/test/file.txt"')
+    assert.equal(commands[0], "chmod 644 '/test/file.txt'")
   })
 
   test('chmod strips file-type bits from directory mode', async () => {
@@ -62,7 +62,7 @@ describe('SshFs maskMode', { concurrency: false }, () => {
     const commands = mockClient.getCommands()
     assert.equal(commands.length, 1)
     // Should strip file-type bits, leaving only 0o755
-    assert.equal(commands[0], 'chmod 755 "/test/dir"')
+    assert.equal(commands[0], "chmod 755 '/test/dir'")
   })
 
   test('chmod strips file-type bits from symlink mode', async () => {
@@ -75,7 +75,7 @@ describe('SshFs maskMode', { concurrency: false }, () => {
     const commands = mockClient.getCommands()
     assert.equal(commands.length, 1)
     // Should strip file-type bits, leaving only 0o777
-    assert.equal(commands[0], 'chmod 777 "/test/link"')
+    assert.equal(commands[0], "chmod 777 '/test/link'")
   })
 
   test('chmod preserves pure permission bits unchanged', async () => {
@@ -87,7 +87,7 @@ describe('SshFs maskMode', { concurrency: false }, () => {
 
     const commands = mockClient.getCommands()
     assert.equal(commands.length, 1)
-    assert.equal(commands[0], 'chmod 755 "/test/file.txt"')
+    assert.equal(commands[0], "chmod 755 '/test/file.txt'")
   })
 
   test('mkdir with mode strips file-type bits', async () => {
@@ -100,7 +100,7 @@ describe('SshFs maskMode', { concurrency: false }, () => {
     const commands = mockClient.getCommands()
     assert.equal(commands.length, 1)
     // Should strip file-type bits, leaving only 0o755
-    assert.equal(commands[0], 'mkdir -m 755 -p "/test/newdir"')
+    assert.equal(commands[0], "mkdir -m 755 -p '/test/newdir'")
   })
 
   test('mkdir with pure permission bits works correctly', async () => {
@@ -112,7 +112,7 @@ describe('SshFs maskMode', { concurrency: false }, () => {
 
     const commands = mockClient.getCommands()
     assert.equal(commands.length, 1)
-    assert.equal(commands[0], 'mkdir -m 755 -p "/test/newdir"')
+    assert.equal(commands[0], "mkdir -m 755 -p '/test/newdir'")
   })
 
   test('mkdir without mode does not include -m flag', async () => {
@@ -123,7 +123,7 @@ describe('SshFs maskMode', { concurrency: false }, () => {
 
     const commands = mockClient.getCommands()
     assert.equal(commands.length, 1)
-    assert.equal(commands[0], 'mkdir -p "/test/newdir"')
+    assert.equal(commands[0], "mkdir -p '/test/newdir'")
   })
 
   test('writeFile with mode strips file-type bits', async () => {
@@ -139,7 +139,7 @@ describe('SshFs maskMode', { concurrency: false }, () => {
     const chmodCmd = commands.find(cmd => cmd.startsWith('chmod'))
     assert.ok(chmodCmd, 'Expected chmod command')
     // Should strip file-type bits, leaving only 0o755
-    assert.equal(chmodCmd, 'chmod 755 "/test/file.txt"')
+    assert.equal(chmodCmd, "chmod 755 '/test/file.txt'")
   })
 
   test('writeFile with pure permission bits works correctly', async () => {
@@ -152,7 +152,7 @@ describe('SshFs maskMode', { concurrency: false }, () => {
     assert.ok(commands.length >= 2)
     const chmodCmd = commands.find(cmd => cmd.startsWith('chmod'))
     assert.ok(chmodCmd, 'Expected chmod command')
-    assert.equal(chmodCmd, 'chmod 644 "/test/file.txt"')
+    assert.equal(chmodCmd, "chmod 644 '/test/file.txt'")
   })
 
   test('writeFile without mode does not include chmod', async () => {

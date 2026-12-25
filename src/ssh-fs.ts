@@ -5,6 +5,7 @@ import type {
   Stats,
   IconvDecoder
 } from './type.js'
+import { quotePosixPath } from './quote-path.js'
 
 export type { SshFsOptions, FileInfo, Stats, IconvDecoder }
 
@@ -73,11 +74,11 @@ export class SshFs {
   }
 
   private rmFolderCmd (remotePath: string) {
-    return this.runCmd(`rmdir "${remotePath}"`)
+    return this.runCmd(`rmdir ${quotePosixPath(remotePath)}`)
   }
 
   private rmCmd (remotePath: string) {
-    return this.runCmd(`rm "${remotePath}"`)
+    return this.runCmd(`rm ${quotePosixPath(remotePath)}`)
   }
 
   async getHomeDir (): Promise<string> {
@@ -112,16 +113,16 @@ export class SshFs {
   }
 
   rmrf (remotePath: string) {
-    return this.runCmd(`rm -rf "${remotePath}"`)
+    return this.runCmd(`rm -rf ${quotePosixPath(remotePath)}`)
   }
 
   touch (remotePath: string) {
-    return this.runCmd(`touch "${remotePath}"`)
+    return this.runCmd(`touch ${quotePosixPath(remotePath)}`)
   }
 
   cp (from: string, to: string): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      const cmd = `cp -r "${from}" "${to}"`
+      const cmd = `cp -r ${quotePosixPath(from)} ${quotePosixPath(to)}`
       this.session.exec(cmd, this.getExecOpts(), (err) => {
         if (err) reject(err)
         else resolve(1)
@@ -131,7 +132,7 @@ export class SshFs {
 
   mv (from: string, to: string): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      const cmd = `mv "${from}" "${to}"`
+      const cmd = `mv ${quotePosixPath(from)} ${quotePosixPath(to)}`
       this.session.exec(cmd, this.getExecOpts(), (err) => {
         if (err) reject(err)
         else resolve(1)
@@ -160,7 +161,7 @@ export class SshFs {
 
   async getFolderSize (folderPath: string): Promise<{ size: string; count: number }> {
     try {
-      const output = await this.runCmd(`du -sh "${folderPath}"`)
+      const output = await this.runCmd(`du -sh ${quotePosixPath(folderPath)}`)
       const size = output.trim().split('\t')[0] || '0'
       return { size, count: 0 }
     } catch {
@@ -169,8 +170,7 @@ export class SshFs {
   }
 
   private async readListings (remotePath: string, flags: string) {
-    const operand = remotePath.startsWith('-') ? './' + remotePath : remotePath
-    const path = "'" + operand.replace(/'/g, "'\\''") + "'"
+    const path = quotePosixPath(remotePath)
     // Probe a known operand. Older BusyBox treats -T as a tab width and can
     // list the working directory successfully after consuming the requested path.
     const script = [
@@ -216,8 +216,8 @@ export class SshFs {
 
   async mkdir (remotePath: string, options: { mode?: number } = {}) {
     const cmd = options.mode
-      ? `mkdir -m ${this.maskMode(options.mode).toString(8)} -p "${remotePath}"`
-      : `mkdir -p "${remotePath}"`
+      ? `mkdir -m ${this.maskMode(options.mode).toString(8)} -p ${quotePosixPath(remotePath)}`
+      : `mkdir -p ${quotePosixPath(remotePath)}`
     return this.runCmd(cmd)
   }
 
@@ -247,12 +247,12 @@ export class SshFs {
   }
 
   readlink (remotePath: string) {
-    return this.runCmd(`readlink "${remotePath}"`).then(output => output.trim())
+    return this.runCmd(`readlink ${quotePosixPath(remotePath)}`).then(output => output.trim())
   }
 
   realpath (remotePath: string) {
-    return this.runCmd(`readlink -f "${remotePath}"`).then(output => output.trim())
-      .catch(() => this.runCmd(`cd "${remotePath}" && pwd`).then(output => output.trim()))
+    return this.runCmd(`readlink -f ${quotePosixPath(remotePath)}`).then(output => output.trim())
+      .catch(() => this.runCmd(`cd ${quotePosixPath(remotePath)} && pwd`).then(output => output.trim()))
   }
 
   lstat (remotePath: string): Promise<Stats> {
@@ -260,11 +260,11 @@ export class SshFs {
   }
 
   chmod (remotePath: string, mode: number) {
-    return this.runCmd(`chmod ${this.maskMode(mode).toString(8)} "${remotePath}"`)
+    return this.runCmd(`chmod ${this.maskMode(mode).toString(8)} ${quotePosixPath(remotePath)}`)
   }
 
   rename (remotePath: string, remotePathNew: string) {
-    return this.runCmd(`mv "${remotePath}" "${remotePathNew}"`)
+    return this.runCmd(`mv ${quotePosixPath(remotePath)} ${quotePosixPath(remotePathNew)}`)
   }
 
   rmFolder (remotePath: string) {
@@ -278,25 +278,25 @@ export class SshFs {
   async readFile (remotePath: string, options?: { chunkSize?: number }): Promise<string> {
     const defaultChunkSize = await this.detectChunkSize()
     const chunkSize = options?.chunkSize ?? defaultChunkSize
-    const lsOutput = await this.runCmd(`ls -la "${remotePath}"`)
+    const lsOutput = await this.runCmd(`ls -la ${quotePosixPath(remotePath)}`)
     const parts = lsOutput.trim().split(/\s+/)
     const fileSize = parts.length >= 5 ? parseInt(parts[4], 10) : 0
 
     if (fileSize <= chunkSize) {
-      const output = await this.runCmd(`cat "${remotePath}"`)
+      const output = await this.runCmd(`cat ${quotePosixPath(remotePath)}`)
       return output
     }
 
     const chunks: string[] = []
     for (let offset = 0; offset < fileSize; offset += chunkSize) {
       try {
-        const cmd = `dd if="${remotePath}" bs=1K skip=${Math.floor(offset / 1024)} count=${Math.ceil(chunkSize / 1024)} 2>/dev/null`
+        const cmd = `dd if=${quotePosixPath(remotePath)} bs=1K skip=${Math.floor(offset / 1024)} count=${Math.ceil(chunkSize / 1024)} 2>/dev/null`
         const chunkOutput = await this.runCmd(cmd)
         if (chunkOutput) {
           chunks.push(chunkOutput)
         }
       } catch {
-        return this.runCmd(`cat "${remotePath}"`)
+        return this.runCmd(`cat ${quotePosixPath(remotePath)}`)
       }
     }
 
@@ -310,27 +310,28 @@ export class SshFs {
 
     if (data.length <= sizeThreshold) {
       const escapedContent = str.replace(/'/g, "'\\''")
-      const cmd = `printf '%s' '${escapedContent}' > "${remotePath}"`
+      const cmd = `printf '%s' '${escapedContent}' > ${quotePosixPath(remotePath)}`
       await this.runCmd(cmd)
     } else {
       const tempBase = `/tmp/ssh-fs-${Date.now()}`
-      await this.runCmd(`mkdir -p "${tempBase}"`)
+      await this.runCmd(`mkdir -p ${quotePosixPath(tempBase)}`)
       try {
         const chunkSize = defaultChunkSize
         for (let i = 0; i < data.length; i += chunkSize) {
           const chunk = data.slice(i, i + chunkSize)
           const chunkFile = `${tempBase}/c${Math.floor(i / chunkSize)}`
           const escapedChunk = chunk.toString('binary').replace(/'/g, "'\\''")
-          await this.runCmd(`printf '%s' '${escapedChunk}' > "${chunkFile}"`)
+          await this.runCmd(`printf '%s' '${escapedChunk}' > ${quotePosixPath(chunkFile)}`)
         }
-        await this.runCmd(`cat ${tempBase}/c* > "${remotePath}"`)
+        // The glob stays outside the quotes so the shell still expands it.
+        await this.runCmd(`cat ${quotePosixPath(tempBase)}/c* > ${quotePosixPath(remotePath)}`)
       } finally {
-        await this.runCmd(`rm -rf "${tempBase}"`)
+        await this.runCmd(`rm -rf ${quotePosixPath(tempBase)}`)
       }
     }
 
     if (mode) {
-      await this.runCmd(`chmod ${this.maskMode(mode).toString(8)} "${remotePath}"`)
+      await this.runCmd(`chmod ${this.maskMode(mode).toString(8)} ${quotePosixPath(remotePath)}`)
     }
   }
 }
